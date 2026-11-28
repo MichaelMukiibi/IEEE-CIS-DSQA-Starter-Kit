@@ -188,6 +188,8 @@ def _rank(question, chunks, dense_emb, bm25, embedder, top_k=TOP_K):
 
 def _build_context(question, chunks, dense_emb, bm25, embedder, tokenizer,
                    max_tokens=MAX_CONTEXT_TOKENS):
+    if not chunks:
+        return ""
     order = _rank(question, chunks, dense_emb, bm25, embedder)
     selected, used = [], 0
     for i in order:
