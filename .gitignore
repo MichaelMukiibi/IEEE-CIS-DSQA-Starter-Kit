@@ -5,3 +5,13 @@
 *.zip
 **/docling_models/
 **/embed_model/
+
+# Scratch: local iteration artifacts (downloaded PDFs, venvs, experiment logs).
+# These are dev-only, never part of any submission.
+.venv/
+scratch/venv/
+scratch/corpus/
+scratch/logs/
+*.parquet
+__pycache__/
+*.pyc
