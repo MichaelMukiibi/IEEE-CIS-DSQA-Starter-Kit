@@ -1,22 +1,28 @@
 """Hybrid-RAG submission — IEEE-CIS Technical Challenge on Domain-Specific QA.
 
+This module is the single source of truth for both the submission and local
+iteration. It is written to run on CPU as well as GPU:
+  * CPU  -> the local harness drives it with a generation shim (bedrock_adapter)
+  * GPU  -> the Codabench eval env runs it with real OLMo 3.1 32B + flash-attn
+
 Innovation over the 02_rag baseline:
   1. Hybrid retrieval: dense (MiniLM) + lexical (BM25) fused by normalized
-     score. Dense retrieval misses exact technical terms ("Be-7", "ICS branch",
-     "bypass ratio"); BM25 misses paraphrases. Reciprocal-free additive fusion
-     over min-max-normalized scores captures both.
-  2. Doc-aware chunking: every chunk is prefixed with its source filename, so
-     retrieved fragments keep provenance — helps both the LLM judge and the
-     expert Q score.
+     score. Dense retrieval misses exact technical terms ("Be-7", "ICS branch");
+     BM25 misses paraphrases. Additive fusion over min-max-normalized scores
+     captures both.
+  2. Doc-aware chunking: every chunk carries its source filename, so retrieved
+     fragments keep provenance (helps both the LLM judge and the expert Q score).
   3. Tunable context budget (default 6000 tokens) sized for the 1-hour budget;
-     the base model here uses flash-attention-2, so prefill is cheap, but we
-     still cap context to keep total inference time low (the tiebreak).
+     flash-attention-2 makes prefill cheap, but we cap context to keep total
+     inference time low (the tiebreak).
 
-Runtime notes for the evaluation environment:
+Config is read from environment variables so the harness can sweep it without
+code edits. All have sensible defaults.
+
+Runtime notes for the eval environment:
   * No internet: MiniLM + Docling layout weights are bundled by build.sh.
-  * Index is cached to /tmp (writable, survives across answer() calls in the
-    same run) so the corpus is only parsed+embedded once.
-  * Base model resolved from the local HF cache by model_id.
+  * Index is cached to a writable dir (default /tmp) so the corpus is parsed and
+    embedded once across all answer() calls in a run.
 """
 
 import os
@@ -24,11 +30,13 @@ import re
 from pathlib import Path
 
 import numpy as np
-import torch
-from rank_bm25 import BM25Okapi
-from sentence_transformers import SentenceTransformer
-from transformers import AutoModelForCausalLM, AutoTokenizer
 
+try:
+    import torch
+except ImportError:  # torch is present in the eval env; only optional locally
+    torch = None
+
+# ---- Config (env-overridable) ----------------------------------------------
 SYSTEM_PROMPT = os.environ.get(
     "PROMPT_SYSTEM",
     "You are a scientific expert. Answer the question accurately and concisely. "
@@ -49,14 +57,14 @@ EMBED_MODEL_PATH = os.environ.get(
     "EMBED_MODEL_PATH", str(Path(__file__).parent / "embed_model")
 )
 INDEX_CACHE = Path(os.environ.get("INDEX_CACHE", "/tmp/dsqa_index.npz"))
-CACHE_DIR = Path(os.environ.get("CACHE_DIR", "/tmp"))
-CACHE_DIR.mkdir(parents=True, exist_ok=True)
 
 _cache = {}
 
 
-# ---- Chunking --------------------------------------------------------------
+# ---- Chunking ---------------------------------------------------------------
 def _chunk_markdown(text: str, source: str, chunk_size=CHUNK_SIZE, overlap=CHUNK_OVERLAP):
+    """Paragraph-aware chunks, each prefixed with its source filename so the
+    retrieved fragment keeps provenance."""
     paragraphs = [p.strip() for p in re.split(r"\n\s*\n", text) if p.strip()]
     chunks, current = [], ""
     for para in paragraphs:
@@ -72,14 +80,17 @@ def _chunk_markdown(text: str, source: str, chunk_size=CHUNK_SIZE, overlap=CHUNK
 
 # ---- Index ------------------------------------------------------------------
 def _build_index(corpus_dir: str):
+    """Parse + chunk + embed every PDF. Runs once; result cached to INDEX_CACHE."""
+    from rank_bm25 import BM25Okapi
+    from sentence_transformers import SentenceTransformer
     from docling.datamodel.base_models import InputFormat
     from docling.datamodel.pipeline_options import PdfPipelineOptions
     from docling.document_converter import DocumentConverter, PdfFormatOption
 
     pipeline_options = PdfPipelineOptions(
         artifacts_path=str(Path(__file__).parent / "docling_models"),
-        do_ocr=False,
-        do_table_structure=False,
+        do_ocr=False,              # corpus is born-digital text, not scans
+        do_table_structure=False,  # avoids needing cv2/libGL in the eval image
     )
     converter = DocumentConverter(
         format_options={InputFormat.PDF: PdfFormatOption(pipeline_options=pipeline_options)}
@@ -107,8 +118,8 @@ def _build_index(corpus_dir: str):
     tokenized = [c.lower().split() for c in all_chunks]
     bm25 = BM25Okapi(tokenized) if USE_BM25 else None
 
-    # Cache the expensive parts to /tmp for subsequent answer() calls.
     try:
+        INDEX_CACHE.parent.mkdir(parents=True, exist_ok=True)
         np.savez_compressed(
             INDEX_CACHE,
             chunks=np.array(all_chunks, dtype=object),
@@ -121,6 +132,9 @@ def _build_index(corpus_dir: str):
 
 
 def _load_index(corpus_dir: str):
+    from rank_bm25 import BM25Okapi
+    from sentence_transformers import SentenceTransformer
+
     if INDEX_CACHE.exists():
         try:
             data = np.load(INDEX_CACHE, allow_pickle=True)
@@ -137,9 +151,16 @@ def _load_index(corpus_dir: str):
     return _build_index(corpus_dir)
 
 
+def _load_index_only(corpus_dir: str):
+    """Load/build just the retrieval index (no LLM). Used by local harness."""
+    return _load_index(corpus_dir)
+
+
 def _load(model_id: str, corpus_dir: str):
+    """Load index + LLM for the real eval (GPU). Cached across answer() calls."""
     if model_id not in _cache:
         chunks, dense_emb, bm25, embedder = _load_index(corpus_dir)
+        from transformers import AutoModelForCausalLM, AutoTokenizer
         tokenizer = AutoTokenizer.from_pretrained(model_id)
         model = AutoModelForCausalLM.from_pretrained(
             model_id, dtype=torch.bfloat16, device_map="cuda",
@@ -150,7 +171,7 @@ def _load(model_id: str, corpus_dir: str):
     return _cache[model_id]
 
 
-# ---- Retrieval --------------------------------------------------------------
+# ---- Retrieval ----------------------------------------------------------------
 def _rank(question, chunks, dense_emb, bm25, embedder, top_k=TOP_K):
     n = len(chunks)
     scores = np.zeros(n)
@@ -183,7 +204,7 @@ def _build_context(question, chunks, dense_emb, bm25, embedder, tokenizer,
     return f"Context retrieved from the corpus:\n\n{body}\n\n---\n\n"
 
 
-# ---- Answer -----------------------------------------------------------------
+# ---- Answer (real submission path: loads a local HF model) -------------------
 def answer(question: str, corpus_dir: str, model_id: str) -> str:
     tokenizer, model, chunks, dense_emb, bm25, embedder = _load(model_id, corpus_dir)
     context = _build_context(question, chunks, dense_emb, bm25, embedder, tokenizer)

@@ -33,6 +33,8 @@ def main():
     ap.add_argument("pipeline", help="module path exposing answer()")
     ap.add_argument("--corpus", default=str(DEFAULT_CORPUS))
     ap.add_argument("--limit", type=int, default=0)
+    ap.add_argument("--model", default=None,
+                    help="generation model id (default: pipeline's own, e.g. Bedrock model)")
     args = ap.parse_args()
 
     qa = json.loads(SAMPLE_QA.read_text())
@@ -43,10 +45,12 @@ def main():
                  f"put proxy PDFs there first (see scratch/README.md)")
 
     pipe = importlib.import_module(args.pipeline)
+    model = args.model or getattr(pipe, "DEFAULT_MODEL", LOCAL_MODEL_ID)
+    print(f"pipeline={args.pipeline}  model={model}  corpus={args.corpus}")
     results = []
     for item in qa:
         t0 = time.time()
-        pred = pipe.answer(item["question"], args.corpus, LOCAL_MODEL_ID)
+        pred = pipe.answer(item["question"], args.corpus, model)
         results.append({
             "id": item["id"], "domain": item["domain"],
             "question": item["question"], "prediction": pred,
