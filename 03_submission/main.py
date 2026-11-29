@@ -39,16 +39,13 @@ except ImportError:  # torch is present in the eval env; only optional locally
 # ---- Config (env-overridable) ----------------------------------------------
 SYSTEM_PROMPT = os.environ.get(
     "PROMPT_SYSTEM",
-    "You are a scientific expert. Answer the question accurately and concisely. "
-    "Lead with the direct answer, then give the supporting technical detail. "
-    "Cite specific numbers with units, figure/table references, and physical "
-    "mechanisms when the context provides them. If the context does not contain "
-    "the answer, say so rather than guessing.",
+    "You are a scientific expert. Answer the following question as accurately "
+    "and concisely as possible based on your knowledge.",
 )
-MAX_NEW_TOKENS = int(os.environ.get("MAX_NEW_TOKENS", "320"))
+MAX_NEW_TOKENS = int(os.environ.get("MAX_NEW_TOKENS", "512"))
 CHUNK_SIZE = int(os.environ.get("CHUNK_SIZE", "800"))
 CHUNK_OVERLAP = int(os.environ.get("CHUNK_OVERLAP", "150"))
-MAX_CONTEXT_TOKENS = int(os.environ.get("MAX_CONTEXT_TOKENS", "6000"))
+MAX_CONTEXT_TOKENS = int(os.environ.get("MAX_CONTEXT_TOKENS", "8000"))
 TOP_K = int(os.environ.get("TOP_K", "6"))
 DENSE_WEIGHT = float(os.environ.get("DENSE_WEIGHT", "0.5"))
 USE_DENSE = os.environ.get("USE_DENSE", "1") == "1"
